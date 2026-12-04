@@ -1,5 +1,6 @@
 
-import mysql.connector
+import psycopg
+from psycopg.rows import dict_row
 import streamlit as st
 import hashlib
 import secrets
@@ -7,41 +8,29 @@ import hmac
 
 
 # ==================================
-# MYSQL CONNECTION
+# POSTGRESQL CONNECTION
 # ==================================
 
 def get_connection():
     try:
-        config = st.secrets["mysql"]
+        config = st.secrets["postgresql"]
 
-        options = {
-            "host": config["host"],
-            "user": config["user"],
-            "password": config["password"],
-            "database": config["database"],
-            "port": int(config.get("port", 3306)),
-            # Fail fast instead of hanging when a cloud database is unreachable
-            "connection_timeout": int(config.get("connect_timeout", 10)),
-        }
-
-        # Optional settings for hosted MySQL (Aiven, TiDB Cloud, Railway...)
-        # Local development needs none of these.
-        ssl_ca = config.get("ssl_ca")
-
-        if ssl_ca:
-            options["ssl_ca"] = ssl_ca
-
-        if config.get("ssl_disabled", False):
-            options["ssl_disabled"] = True
-
-        return mysql.connector.connect(**options)
+        return psycopg.connect(
+            host=config["host"],
+            user=config["user"],
+            password=config["password"],
+            dbname=config["dbname"],
+            port=int(config.get("port", 5432)),
+            sslmode=config.get("sslmode", "require"),
+            connect_timeout=int(config.get("connect_timeout", 10))
+        )
 
     except KeyError as missing:
-        st.error(f"Missing MySQL setting in secrets: {missing}")
+        st.error(f"Missing PostgreSQL setting: {missing}")
         return None
 
-    except mysql.connector.Error as error:
-        st.error(f"MySQL connection failed: {error}")
+    except psycopg.Error as error:
+        st.error(f"PostgreSQL connection failed: {error}")
         return None
 
 
@@ -72,14 +61,20 @@ def verify_password(password, salt, stored_hash):
 
 
 # ==================================
-# ADMIN BOOTSTRAP (secrets.toml)
+# ADMIN EMAILS
 # ==================================
 
 def get_admin_emails():
-    """Emails listed under [admin] emails in secrets are always admins."""
+
     try:
         emails = st.secrets["admin"]["emails"]
-        return [str(e).strip().lower() for e in emails if str(e).strip()]
+
+        return [
+            str(email).strip().lower()
+            for email in emails
+            if str(email).strip()
+        ]
+
     except Exception:
         return []
 
@@ -95,81 +90,44 @@ def initialize_database():
     if connection is None:
         return False
 
-    cursor = None
-
     try:
-        cursor = connection.cursor()
+        with connection.cursor() as cursor:
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INT AUTO_INCREMENT PRIMARY KEY,
-                full_name VARCHAR(100) NOT NULL,
-                email VARCHAR(150) UNIQUE NOT NULL,
-                password_hash VARCHAR(255) NOT NULL,
-                password_salt VARCHAR(64) NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+            cursor.execute("""
+                ALTER TABLE users
+                ADD COLUMN IF NOT EXISTS role
+                VARCHAR(10) NOT NULL DEFAULT 'user'
+            """)
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS chat_sessions (
-                chat_id INT AUTO_INCREMENT PRIMARY KEY,
-                user_id INT NOT NULL,
-                chat_title VARCHAR(255) DEFAULT 'New Chat',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    ON UPDATE CURRENT_TIMESTAMP,
-                FOREIGN KEY (user_id)
-                    REFERENCES users(user_id)
-                    ON DELETE CASCADE
-            )
-        """)
+            cursor.execute("""
+                ALTER TABLE users
+                ADD COLUMN IF NOT EXISTS is_active
+                BOOLEAN NOT NULL DEFAULT TRUE
+            """)
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS chat_messages (
-                message_id INT AUTO_INCREMENT PRIMARY KEY,
-                chat_id INT NOT NULL,
-                role ENUM('user', 'assistant') NOT NULL,
-                message_text LONGTEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (chat_id)
-                    REFERENCES chat_sessions(chat_id)
-                    ON DELETE CASCADE
-            )
-        """)
+            cursor.execute("""
+                ALTER TABLE users
+                ADD COLUMN IF NOT EXISTS last_login
+                TIMESTAMP NULL
+            """)
 
-        # Admin-panel columns (safe to run on an existing database)
-        for column, definition in (
-            ("role", "VARCHAR(10) NOT NULL DEFAULT 'user'"),
-            ("is_active", "TINYINT(1) NOT NULL DEFAULT 1"),
-            ("last_login", "TIMESTAMP NULL DEFAULT NULL"),
-        ):
-            try:
-                cursor.execute(
-                    f"ALTER TABLE users ADD COLUMN {column} {definition}"
-                )
-            except mysql.connector.Error as alter_error:
-                # 1060 = duplicate column name (already migrated)
-                if alter_error.errno != 1060:
-                    raise
+            for admin_email in get_admin_emails():
 
-        # Promote emails listed in secrets [admin] emails = [...]
-        for admin_email in get_admin_emails():
-            cursor.execute(
-                "UPDATE users SET role = 'admin' WHERE email = %s",
-                (admin_email,)
-            )
+                cursor.execute("""
+                    UPDATE users
+                    SET role = 'admin'
+                    WHERE LOWER(email) = %s
+                """, (admin_email,))
 
         connection.commit()
         return True
 
-    except mysql.connector.Error as error:
+    except psycopg.Error as error:
+        connection.rollback()
         st.error(f"Database initialization failed: {error}")
         return False
 
     finally:
-        if cursor:
-            cursor.close()
         connection.close()
 
 
@@ -184,41 +142,48 @@ def register_user(full_name, email, password):
     if connection is None:
         return False, "Database connection failed.", None
 
-    cursor = None
-
     try:
-        cursor = connection.cursor()
-
         salt, password_hash = hash_password(password)
 
         clean_email = email.strip().lower()
-        role = "admin" if clean_email in get_admin_emails() else "user"
 
-        cursor.execute("""
-            INSERT INTO users
-            (full_name, email, password_hash, password_salt, role)
-            VALUES (%s, %s, %s, %s, %s)
-        """, (
-            full_name.strip(),
-            clean_email,
-            password_hash,
-            salt,
-            role
-        ))
+        role = (
+            "admin"
+            if clean_email in get_admin_emails()
+            else "user"
+        )
+
+        with connection.cursor() as cursor:
+
+            cursor.execute("""
+                INSERT INTO users
+                (full_name, email, password_hash,
+                 password_salt, role)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING user_id
+            """, (
+                full_name.strip(),
+                clean_email,
+                password_hash,
+                salt,
+                role
+            ))
+
+            user_id = cursor.fetchone()[0]
 
         connection.commit()
 
-        return True, "Registration successful!", cursor.lastrowid
+        return True, "Registration successful!", user_id
 
-    except mysql.connector.IntegrityError:
+    except psycopg.IntegrityError:
+        connection.rollback()
         return False, "Email already registered.", None
 
-    except mysql.connector.Error as error:
+    except psycopg.Error as error:
+        connection.rollback()
         return False, f"Registration failed: {error}", None
 
     finally:
-        if cursor:
-            cursor.close()
         connection.close()
 
 
@@ -233,54 +198,54 @@ def authenticate_user(email, password):
     if connection is None:
         return None
 
-    cursor = None
-
     try:
-        cursor = connection.cursor(dictionary=True)
+        with connection.cursor(row_factory=dict_row) as cursor:
 
-        cursor.execute("""
-            SELECT user_id, full_name, email,
-                   password_hash, password_salt, role, is_active
-            FROM users
-            WHERE email = %s
-        """, (email.strip().lower(),))
+            cursor.execute("""
+                SELECT user_id, full_name, email,
+                       password_hash, password_salt,
+                       role, is_active
+                FROM users
+                WHERE email = %s
+            """, (email.strip().lower(),))
 
-        user = cursor.fetchone()
+            user = cursor.fetchone()
 
-        if not user:
+            if not user:
+                return None
+
+            if verify_password(
+                password,
+                user["password_salt"],
+                user["password_hash"]
+            ):
+
+                if not user["is_active"]:
+                    return {"disabled": True}
+
+                cursor.execute("""
+                    UPDATE users
+                    SET last_login = CURRENT_TIMESTAMP
+                    WHERE user_id = %s
+                """, (user["user_id"],))
+
+                connection.commit()
+
+                return {
+                    "user_id": user["user_id"],
+                    "full_name": user["full_name"],
+                    "email": user["email"],
+                    "role": user["role"]
+                }
+
             return None
 
-        if verify_password(
-            password,
-            user["password_salt"],
-            user["password_hash"]
-        ):
-            if not user["is_active"]:
-                return {"disabled": True}
-
-            cursor.execute(
-                "UPDATE users SET last_login = CURRENT_TIMESTAMP "
-                "WHERE user_id = %s",
-                (user["user_id"],)
-            )
-            connection.commit()
-
-            return {
-                "user_id": user["user_id"],
-                "full_name": user["full_name"],
-                "email": user["email"],
-                "role": user["role"]
-            }
-
-        return None
-
-    except mysql.connector.Error as error:
+    except psycopg.Error as error:
+        connection.rollback()
         st.error(f"Login error: {error}")
         return None
 
     finally:
-        if cursor:
-            cursor.close()
         connection.close()
 
 
@@ -295,26 +260,27 @@ def create_chat(user_id):
     if connection is None:
         return None
 
-    cursor = None
-
     try:
-        cursor = connection.cursor()
+        with connection.cursor() as cursor:
 
-        cursor.execute("""
-            INSERT INTO chat_sessions (user_id, chat_title)
-            VALUES (%s, %s)
-        """, (user_id, "New Chat"))
+            cursor.execute("""
+                INSERT INTO chat_sessions
+                (user_id, chat_title)
+                VALUES (%s, %s)
+                RETURNING chat_id
+            """, (user_id, "New Chat"))
+
+            chat_id = cursor.fetchone()[0]
 
         connection.commit()
-        return cursor.lastrowid
+        return chat_id
 
-    except mysql.connector.Error as error:
+    except psycopg.Error as error:
+        connection.rollback()
         st.error(f"Chat creation failed: {error}")
         return None
 
     finally:
-        if cursor:
-            cursor.close()
         connection.close()
 
 
@@ -332,57 +298,48 @@ def save_message(chat_id, role, message_text, user_id=None):
     if connection is None:
         return False
 
-    cursor = None
-
     try:
-        cursor = connection.cursor()
+        with connection.cursor() as cursor:
 
-        # Verify chat ownership when user_id is supplied
-        if user_id is not None:
+            if user_id is not None:
+
+                cursor.execute("""
+                    SELECT chat_id
+                    FROM chat_sessions
+                    WHERE chat_id = %s AND user_id = %s
+                """, (chat_id, user_id))
+
+                if not cursor.fetchone():
+                    return False
+
             cursor.execute("""
-                SELECT chat_id
-                FROM chat_sessions
-                WHERE chat_id = %s AND user_id = %s
-            """, (chat_id, user_id))
+                INSERT INTO chat_messages
+                (chat_id, role, message_text)
+                VALUES (%s, %s, %s)
+            """, (chat_id, role, message_text))
 
-            if not cursor.fetchone():
-                return False
-
-        cursor.execute("""
-            INSERT INTO chat_messages
-            (chat_id, role, message_text)
-            VALUES (%s, %s, %s)
-        """, (chat_id, role, message_text))
-
-        if role == "user":
-            cursor.execute("""
-                UPDATE chat_sessions
-                SET chat_title = CASE
-                    WHEN chat_title = 'New Chat'
-                    THEN %s
-                    ELSE chat_title
-                END,
-                updated_at = CURRENT_TIMESTAMP
-                WHERE chat_id = %s
-            """, (message_text[:100], chat_id))
-
-        else:
             cursor.execute("""
                 UPDATE chat_sessions
-                SET updated_at = CURRENT_TIMESTAMP
+                SET
+                    chat_title = CASE
+                        WHEN chat_title = 'New Chat'
+                        AND %s = 'user'
+                        THEN %s
+                        ELSE chat_title
+                    END,
+                    updated_at = CURRENT_TIMESTAMP
                 WHERE chat_id = %s
-            """, (chat_id,))
+            """, (role, message_text[:100], chat_id))
 
         connection.commit()
         return True
 
-    except mysql.connector.Error as error:
+    except psycopg.Error as error:
+        connection.rollback()
         st.error(f"Message save failed: {error}")
         return False
 
     finally:
-        if cursor:
-            cursor.close()
         connection.close()
 
 
@@ -397,30 +354,25 @@ def get_user_chats(user_id, search_text=""):
     if connection is None:
         return []
 
-    cursor = None
-
     try:
-        cursor = connection.cursor(dictionary=True)
+        with connection.cursor(row_factory=dict_row) as cursor:
 
-        search_text = search_text.strip()
+            cursor.execute("""
+                SELECT chat_id, chat_title,
+                       created_at, updated_at
+                FROM chat_sessions
+                WHERE user_id = %s
+                AND chat_title ILIKE %s
+                ORDER BY updated_at DESC
+            """, (user_id, f"%{search_text.strip()}%"))
 
-        cursor.execute("""
-            SELECT chat_id, chat_title, created_at, updated_at
-            FROM chat_sessions
-            WHERE user_id = %s
-            AND chat_title LIKE %s
-            ORDER BY updated_at DESC
-        """, (user_id, f"%{search_text}%"))
+            return cursor.fetchall()
 
-        return cursor.fetchall()
-
-    except mysql.connector.Error as error:
+    except psycopg.Error as error:
         st.error(f"Chat history error: {error}")
         return []
 
     finally:
-        if cursor:
-            cursor.close()
         connection.close()
 
 
@@ -435,30 +387,26 @@ def get_chat_messages(chat_id, user_id):
     if connection is None:
         return []
 
-    cursor = None
-
     try:
-        cursor = connection.cursor(dictionary=True)
+        with connection.cursor(row_factory=dict_row) as cursor:
 
-        cursor.execute("""
-            SELECT m.role, m.message_text, m.created_at
-            FROM chat_messages m
-            INNER JOIN chat_sessions c
-                ON m.chat_id = c.chat_id
-            WHERE m.chat_id = %s
-            AND c.user_id = %s
-            ORDER BY m.message_id ASC
-        """, (chat_id, user_id))
+            cursor.execute("""
+                SELECT m.role, m.message_text, m.created_at
+                FROM chat_messages m
+                INNER JOIN chat_sessions c
+                    ON m.chat_id = c.chat_id
+                WHERE m.chat_id = %s
+                AND c.user_id = %s
+                ORDER BY m.message_id ASC
+            """, (chat_id, user_id))
 
-        return cursor.fetchall()
+            return cursor.fetchall()
 
-    except mysql.connector.Error as error:
+    except psycopg.Error as error:
         st.error(f"Messages loading failed: {error}")
         return []
 
     finally:
-        if cursor:
-            cursor.close()
         connection.close()
 
 
@@ -473,28 +421,27 @@ def rename_chat(chat_id, user_id, new_title):
     if connection is None:
         return False
 
-    cursor = None
-
     try:
-        cursor = connection.cursor()
+        with connection.cursor() as cursor:
 
-        cursor.execute("""
-            UPDATE chat_sessions
-            SET chat_title = %s,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE chat_id = %s AND user_id = %s
-        """, (new_title.strip()[:255], chat_id, user_id))
+            cursor.execute("""
+                UPDATE chat_sessions
+                SET chat_title = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE chat_id = %s AND user_id = %s
+            """, (new_title.strip()[:255], chat_id, user_id))
+
+            updated = cursor.rowcount > 0
 
         connection.commit()
-        return cursor.rowcount > 0
+        return updated
 
-    except mysql.connector.Error as error:
+    except psycopg.Error as error:
+        connection.rollback()
         st.error(f"Chat rename failed: {error}")
         return False
 
     finally:
-        if cursor:
-            cursor.close()
         connection.close()
 
 
@@ -509,126 +456,165 @@ def delete_chat(chat_id, user_id):
     if connection is None:
         return False
 
-    cursor = None
-
     try:
-        cursor = connection.cursor()
+        with connection.cursor() as cursor:
 
-        cursor.execute("""
-            DELETE FROM chat_sessions
-            WHERE chat_id = %s AND user_id = %s
-        """, (chat_id, user_id))
+            cursor.execute("""
+                DELETE FROM chat_sessions
+                WHERE chat_id = %s AND user_id = %s
+            """, (chat_id, user_id))
+
+            deleted = cursor.rowcount > 0
 
         connection.commit()
-        return cursor.rowcount > 0
+        return deleted
 
-    except mysql.connector.Error as error:
+    except psycopg.Error as error:
+        connection.rollback()
         st.error(f"Chat deletion failed: {error}")
         return False
 
     finally:
-        if cursor:
-            cursor.close()
         connection.close()
 
 
 # ==================================
-# ADMIN: HELPERS
+# ADMIN QUERY HELPERS
 # ==================================
 
 def _admin_query(sql, params=(), one=False):
+
     connection = get_connection()
 
     if connection is None:
         return None if one else []
 
-    cursor = None
-
     try:
-        cursor = connection.cursor(dictionary=True)
-        cursor.execute(sql, params)
-        return cursor.fetchone() if one else cursor.fetchall()
+        with connection.cursor(row_factory=dict_row) as cursor:
 
-    except mysql.connector.Error as error:
+            cursor.execute(sql, params)
+
+            return (
+                cursor.fetchone()
+                if one
+                else cursor.fetchall()
+            )
+
+    except psycopg.Error as error:
         st.error(f"Admin query failed: {error}")
         return None if one else []
 
     finally:
-        if cursor:
-            cursor.close()
         connection.close()
 
 
 def _admin_execute(sql, params=()):
+
     connection = get_connection()
 
     if connection is None:
         return 0
 
-    cursor = None
-
     try:
-        cursor = connection.cursor()
-        cursor.execute(sql, params)
-        connection.commit()
-        return cursor.rowcount
+        with connection.cursor() as cursor:
 
-    except mysql.connector.Error as error:
+            cursor.execute(sql, params)
+            affected = cursor.rowcount
+
+        connection.commit()
+        return affected
+
+    except psycopg.Error as error:
+        connection.rollback()
         st.error(f"Admin action failed: {error}")
         return 0
 
     finally:
-        if cursor:
-            cursor.close()
         connection.close()
 
 
 # ==================================
-# ADMIN: DASHBOARD STATS
+# ADMIN DASHBOARD STATS
 # ==================================
 
 def get_admin_stats():
+
     row = _admin_query("""
         SELECT
-          (SELECT COUNT(*) FROM users) AS total_users,
-          (SELECT COUNT(*) FROM users WHERE is_active = 1) AS active_users,
-          (SELECT COUNT(*) FROM users WHERE role = 'admin') AS admins,
-          (SELECT COUNT(*) FROM users
-             WHERE created_at >= NOW() - INTERVAL 7 DAY) AS new_users_7d,
-          (SELECT COUNT(*) FROM chat_sessions) AS total_chats,
-          (SELECT COUNT(*) FROM chat_messages) AS total_messages,
-          (SELECT COUNT(*) FROM chat_messages
-             WHERE created_at >= NOW() - INTERVAL 1 DAY) AS messages_24h
+            (SELECT COUNT(*) FROM users) AS total_users,
+
+            (SELECT COUNT(*) FROM users
+             WHERE is_active = TRUE) AS active_users,
+
+            (SELECT COUNT(*) FROM users
+             WHERE role = 'admin') AS admins,
+
+            (SELECT COUNT(*) FROM users
+             WHERE created_at >=
+             CURRENT_TIMESTAMP - INTERVAL '7 days'
+            ) AS new_users_7d,
+
+            (SELECT COUNT(*) FROM chat_sessions)
+            AS total_chats,
+
+            (SELECT COUNT(*) FROM chat_messages)
+            AS total_messages,
+
+            (SELECT COUNT(*) FROM chat_messages
+             WHERE created_at >=
+             CURRENT_TIMESTAMP - INTERVAL '1 day'
+            ) AS messages_24h
+
     """, one=True)
 
     return row or {}
 
 
+# ==================================
+# ADMIN DAILY ACTIVITY
+# ==================================
+
 def get_daily_activity(days=14):
-    """Messages and new signups per day for the last N days."""
+
     messages = _admin_query("""
-        SELECT DATE(created_at) AS day, COUNT(*) AS messages
+        SELECT DATE(created_at) AS day,
+               COUNT(*) AS messages
         FROM chat_messages
-        WHERE created_at >= CURDATE() - INTERVAL %s DAY
+        WHERE created_at >=
+              CURRENT_DATE - (%s * INTERVAL '1 day')
         GROUP BY DATE(created_at)
+        ORDER BY day
     """, (int(days) - 1,))
 
     signups = _admin_query("""
-        SELECT DATE(created_at) AS day, COUNT(*) AS signups
+        SELECT DATE(created_at) AS day,
+               COUNT(*) AS signups
         FROM users
-        WHERE created_at >= CURDATE() - INTERVAL %s DAY
+        WHERE created_at >=
+              CURRENT_DATE - (%s * INTERVAL '1 day')
         GROUP BY DATE(created_at)
+        ORDER BY day
     """, (int(days) - 1,))
 
     return messages, signups
 
 
+# ==================================
+# ADMIN TOP USERS
+# ==================================
+
 def get_top_users(limit=5):
+
     return _admin_query("""
-        SELECT u.full_name, u.email, COUNT(m.message_id) AS messages
+        SELECT
+            u.full_name,
+            u.email,
+            COUNT(m.message_id) AS messages
         FROM users u
-        JOIN chat_sessions c ON c.user_id = u.user_id
-        JOIN chat_messages m ON m.chat_id = c.chat_id
+        JOIN chat_sessions c
+            ON c.user_id = u.user_id
+        JOIN chat_messages m
+            ON m.chat_id = c.chat_id
         WHERE m.role = 'user'
         GROUP BY u.user_id, u.full_name, u.email
         ORDER BY messages DESC
@@ -637,77 +623,118 @@ def get_top_users(limit=5):
 
 
 # ==================================
-# ADMIN: USER MANAGEMENT
+# ADMIN USER MANAGEMENT
 # ==================================
 
 def admin_list_users(search_text=""):
+
+    search = f"%{search_text.strip()}%"
+
     return _admin_query("""
-        SELECT u.user_id, u.full_name, u.email, u.role, u.is_active,
-               u.created_at, u.last_login,
-               (SELECT COUNT(*) FROM chat_sessions c
-                  WHERE c.user_id = u.user_id) AS chats,
-               (SELECT COUNT(*) FROM chat_messages m
-                  JOIN chat_sessions c2 ON c2.chat_id = m.chat_id
-                  WHERE c2.user_id = u.user_id) AS messages
+        SELECT
+            u.user_id,
+            u.full_name,
+            u.email,
+            u.role,
+            u.is_active,
+            u.created_at,
+            u.last_login,
+
+            (SELECT COUNT(*)
+             FROM chat_sessions c
+             WHERE c.user_id = u.user_id) AS chats,
+
+            (SELECT COUNT(*)
+             FROM chat_messages m
+             JOIN chat_sessions c2
+                 ON c2.chat_id = m.chat_id
+             WHERE c2.user_id = u.user_id) AS messages
+
         FROM users u
-        WHERE u.full_name LIKE %s OR u.email LIKE %s
+        WHERE u.full_name ILIKE %s
+           OR u.email ILIKE %s
         ORDER BY u.created_at DESC
-    """, (f"%{search_text.strip()}%", f"%{search_text.strip()}%"))
+    """, (search, search))
 
 
 def admin_count_admins():
-    row = _admin_query(
-        "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND is_active = 1",
-        one=True
-    )
+
+    row = _admin_query("""
+        SELECT COUNT(*) AS n
+        FROM users
+        WHERE role = 'admin'
+        AND is_active = TRUE
+    """, one=True)
+
     return (row or {}).get("n", 0)
 
 
 def admin_set_role(user_id, role):
+
     if role not in ("user", "admin"):
         return False
-    return _admin_execute(
-        "UPDATE users SET role = %s WHERE user_id = %s", (role, user_id)
-    ) > 0
+
+    return _admin_execute("""
+        UPDATE users
+        SET role = %s
+        WHERE user_id = %s
+    """, (role, user_id)) > 0
 
 
 def admin_set_active(user_id, active):
-    return _admin_execute(
-        "UPDATE users SET is_active = %s WHERE user_id = %s",
-        (1 if active else 0, user_id)
-    ) > 0
+
+    return _admin_execute("""
+        UPDATE users
+        SET is_active = %s
+        WHERE user_id = %s
+    """, (bool(active), user_id)) > 0
 
 
 def admin_reset_password(user_id, new_password):
+
     salt, password_hash = hash_password(new_password)
-    return _admin_execute(
-        "UPDATE users SET password_hash = %s, password_salt = %s "
-        "WHERE user_id = %s",
-        (password_hash, salt, user_id)
-    ) > 0
+
+    return _admin_execute("""
+        UPDATE users
+        SET password_hash = %s,
+            password_salt = %s
+        WHERE user_id = %s
+    """, (password_hash, salt, user_id)) > 0
 
 
 def admin_delete_user(user_id):
-    # chat_sessions / chat_messages are removed by ON DELETE CASCADE
-    return _admin_execute(
-        "DELETE FROM users WHERE user_id = %s", (user_id,)
-    ) > 0
+
+    return _admin_execute("""
+        DELETE FROM users
+        WHERE user_id = %s
+    """, (user_id,)) > 0
 
 
 # ==================================
-# ADMIN: CHAT BROWSER
+# ADMIN CHAT BROWSER
 # ==================================
 
 def admin_list_chats(user_id=None, search_text=""):
+
     sql = """
-        SELECT c.chat_id, c.chat_title, c.created_at, c.updated_at,
-               u.full_name, u.email,
-               (SELECT COUNT(*) FROM chat_messages m
-                  WHERE m.chat_id = c.chat_id) AS messages
+        SELECT
+            c.chat_id,
+            c.chat_title,
+            c.created_at,
+            c.updated_at,
+            u.full_name,
+            u.email,
+
+            (SELECT COUNT(*)
+             FROM chat_messages m
+             WHERE m.chat_id = c.chat_id) AS messages
+
         FROM chat_sessions c
-        JOIN users u ON u.user_id = c.user_id
-        WHERE c.chat_title LIKE %s
+        JOIN users u
+            ON u.user_id = c.user_id
+        WHERE c.chat_title ILIKE %s
     """
+
     params = [f"%{search_text.strip()}%"]
 
     if user_id:
@@ -720,6 +747,7 @@ def admin_list_chats(user_id=None, search_text=""):
 
 
 def admin_get_chat_messages(chat_id):
+
     return _admin_query("""
         SELECT role, message_text, created_at
         FROM chat_messages
@@ -729,6 +757,8 @@ def admin_get_chat_messages(chat_id):
 
 
 def admin_delete_chat(chat_id):
-    return _admin_execute(
-        "DELETE FROM chat_sessions WHERE chat_id = %s", (chat_id,)
-    ) > 0
+
+    return _admin_execute("""
+        DELETE FROM chat_sessions
+        WHERE chat_id = %s
+    """, (chat_id,)) > 0

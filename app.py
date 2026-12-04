@@ -122,8 +122,8 @@ if not st.session_state.database_ready:
     try:
         if not initialize_database():
             st.error(
-                "Database connection failed. Check the [mysql] section "
-                "of your secrets (host, user, password, database, port)."
+                "Database connection failed. Check the [postgresql] section "
+                "of your secrets (host, user, password, dbname, port)."
             )
             st.stop()
 
@@ -784,7 +784,7 @@ def render_sidebar(user, user_id):
 
             st.rerun()
 
-        st.caption(f"{MODEL} · Gemini · MySQL")
+        st.caption(f"{MODEL} · Gemini · PostgreSQL")
 
 
 # =====================================================
